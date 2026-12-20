@@ -1,268 +1,286 @@
 import asyncio
 import json
-import logging
 import os
-import uuid
 from datetime import datetime, timedelta
-from aiogram import Bot, Dispatcher, F, types
-from aiogram.filters import CommandStart, Command
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
-    InlineKeyboardMarkup,
+    CallbackQuery,
     InlineKeyboardButton,
+    InlineKeyboardMarkup,
     LabeledPrice,
-    PreCheckoutQuery
+    Message,
+    PreCheckoutQuery,
 )
 
-# --- БАЗОВЫЕ НАСТРОЙКИ ---
+# ================= НАСТРОЙКИ =================
 BOT_TOKEN = "9123572239:AAGpv7hHLDzDW3lpquxNmixNjt_y74uv63A"
-ADMIN_ID = 8574772844  # Замените на ваш Telegram ID (узнать можно в @userinfobot)
+ADMIN_IDS = [8574772844]  # Замените на ваш числовой Telegram ID
 CONFIG_FILE = "bot_config.json"
+USERS_FILE = "users_db.json"
 
-# Настройки по умолчанию (создадутся в bot_config.json при первом запуске)
+# Базовая конфигурация (создастся автоматически при первом запуске)
 DEFAULT_CONFIG = {
     "tariffs": {
-        "1m": {"name": "1 месяц", "days": 30, "price_stars": 100, "price_rub": 199},
-        "3m": {"name": "3 месяца", "days": 90, "price_stars": 250, "price_rub": 499},
-        "12m": {"name": "1 год", "days": 365, "price_stars": 750, "price_rub": 1490}
+        "t1": {"name": "1 месяц", "days": 30, "stars": 100},
+        "t3": {"name": "3 месяца", "days": 90, "stars": 250},
+        "t12": {"name": "1 год", "days": 365, "stars": 800},
     },
     "locations": {
         "nl": {
-            "name": "🇳🇱 Нидерланды",
-            "ip": "198.51.100.1",
-            "port": 443,
-            "pbk": "ВАШ_PBK_ОТ_REALITY",
-            "sid": "ВАШ_SID",
-            "sni": "google.com"
-        }
-    }
+            "name": "🇳🇱 Нидерланды (Амстердам)",
+            "key": "vless://11111111-1111-1111-1111-111111111111@https://example.com",
+        },
+        "de": {
+            "name": "🇩🇪 Германия (Франкфурт)",
+            "key": "vless://22222222-2222-2222-2222-222222222222@https://example.com",
+        },
+    },
 }
 
-# Временная база пользователей (в продакшене замените на SQLite)
-users_db = {}
 
-logging.basicConfig(level=logging.INFO)
-bot = Bot(token=BOT_TOKEN)
-dp = Dispatcher()
-
-
-# --- РАБОТА С КОНФИГОМ (СОХРАНЕНИЕ ТАРИФОВ И ЛОКАЦИЙ) ---
-def load_config() -> dict:
-    if not os.path.exists(CONFIG_FILE):
-        save_config(DEFAULT_CONFIG)
-        return DEFAULT_CONFIG
-    with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+# ================= РАБОТА С БАЗОЙ И КОНФИГОМ =================
+def load_json(filename: str, default_data: dict) -> dict:
+    if not os.path.exists(filename):
+        with open(filename, "w", encoding="utf-8") as f:
+            json.dump(default_data, f, ensure_ascii=False, indent=4)
+        return default_data
+    with open(filename, "r", encoding="utf-8") as f:
         return json.load(f)
 
 
-def save_config(data: dict):
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+def save_json(filename: str, data: dict):
+    with open(filename, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=4)
 
 
-config = load_config()
+config = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+users_db = load_json(USERS_FILE, {})
 
 
-# --- СОСТОЯНИЯ FSM ДЛЯ АДМИН-ПАНЕЛИ ---
+def get_user(user_id: int) -> dict:
+    uid = str(user_id)
+    if uid not in users_db:
+        users_db[uid] = {"expires_at": None, "location": None}
+        save_json(USERS_FILE, users_db)
+    return users_db[uid]
+
+
+def is_sub_active(user_data: dict) -> bool:
+    if not user_data.get("expires_at"):
+        return False
+    exp = datetime.fromisoformat(user_data["expires_at"])
+    return exp > datetime.now()
+
+
+# ================= СОСТОЯНИЯ (FSM) ДЛЯ АДМИНКИ =================
 class AdminStates(StatesGroup):
-    # Добавление тарифа
-    add_tariff_name = State()
-    add_tariff_days = State()
-    add_tariff_stars = State()
-    add_tariff_rub = State()
-
-    # Редактирование тарифа
-    edit_tariff_days = State()
-    edit_tariff_price = State()
-
-    # Добавление локации
-    add_loc_name = State()
-    add_loc_ip = State()
-    add_loc_port = State()
-    add_loc_pbk = State()
-    add_loc_sid = State()
+    waiting_tariff_data = State()
+    waiting_edit_tariff = State()
+    waiting_location_data = State()
 
 
-# --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
-def is_sub_active(user_id: int) -> bool:
-    user = users_db.get(user_id)
-    return bool(user and user.get("expires_at") and user["expires_at"] > datetime.now())
-
-
-def generate_vless_key(user_id: int, loc_code: str) -> str:
-    loc = config["locations"].get(loc_code) or next(iter(config["locations"].values()))
-    user_uuid = users_db[user_id]["uuid"]
-    return (
-        f"vless://{user_uuid}@{loc['ip']}:{loc['port']}"
-        f"?type=tcp&security=reality&pbk={loc['pbk']}&fp=chrome"
-        f"&sni={loc.get('sni', 'google.com')}&sid={loc['sid']}&spx=%2F#VPN_{loc_code.upper()}_{user_id}"
+# ================= КЛАВИАТУРЫ =================
+def main_menu_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="💳 Купить / Продлить подписку", callback_data="menu_tariffs")],
+            [InlineKeyboardButton(text="🌍 Выбрать локацию и получить ключ", callback_data="menu_locations")],
+            [InlineKeyboardButton(text="👤 Мой профиль", callback_data="menu_profile")],
+            [InlineKeyboardButton(text="📖 Инструкция по подключению", callback_data="menu_help")],
+        ]
     )
 
 
-def activate_subscription(user_id: int, days: int):
-    now = datetime.now()
-    default_loc = next(iter(config["locations"].keys()))
-    if user_id not in users_db:
-        users_db[user_id] = {
-            "uuid": str(uuid.uuid4()),
-            "location": default_loc,
-            "expires_at": now + timedelta(days=days)
-        }
+def back_to_main_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="🔙 В главное меню", callback_data="back_main")]]
+    )
+
+
+# ================= РОУТЕР И ОБРАБОТЧИКИ =================
+router = Router()
+
+
+@router.message(CommandStart())
+async def cmd_start(message: Message):
+    get_user(message.from_user.id)
+    text = (
+        "👋 **Добро пожаловать в VPN-сервис!**\n\n"
+        "• Высокая скорость и стабильное соединение\n"
+        "• Современный протокол VLESS Reality\n"
+        "• Мгновенная выдача ключа после оплаты\n\n"
+        "Выберите нужное действие в меню ниже:"
+    )
+    await message.answer(text, reply_markup=main_menu_kb(), parse_mode="Markdown")
+
+
+@router.callback_query(F.data == "back_main")
+async def cb_back_main(callback: CallbackQuery):
+    await callback.message.edit_text(
+        "Главное меню. Выберите действие:", reply_markup=main_menu_kb()
+    )
+    await callback.answer()
+
+
+# --- ПРОФИЛЬ ---
+@router.callback_query(F.data == "menu_profile")
+async def cb_profile(callback: CallbackQuery):
+    user = get_user(callback.from_user.id)
+    if is_sub_active(user):
+        exp_date = datetime.fromisoformat(user["expires_at"]).strftime("%d.%m.%Y %H:%M")
+        status = f"✅ Активна до **{exp_date}**"
     else:
-        current_exp = users_db[user_id]["expires_at"]
-        base_date = current_exp if current_exp > now else now
-        users_db[user_id]["expires_at"] = base_date + timedelta(days=days)
+        status = "❌ Не активна"
 
-
-# --- ПОЛЬЗОВАТЕЛЬСКИЕ КЛАВИАТУРЫ ---
-def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
-    buttons = [
-        [InlineKeyboardButton(text="💳 Купить / Продлить подписку", callback_data="tariffs")],
-        [InlineKeyboardButton(text="🔑 Мой ключ доступа", callback_data="get_key")],
-        [InlineKeyboardButton(text="🌍 Сменить локацию", callback_data="choose_loc")],
-        [InlineKeyboardButton(text="📊 Профиль и статус", callback_data="status")],
-        [InlineKeyboardButton(text="📱 Инструкция", callback_data="instructions")]
-    ]
-    if user_id == ADMIN_ID:
-        buttons.append([InlineKeyboardButton(text="⚙️ Админ-панель", callback_data="admin_menu")])
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
-
-
-def tariffs_kb() -> InlineKeyboardMarkup:
-    buttons = []
-    for code, info in config["tariffs"].items():
-        btn_text = f"{info['name']} ({info['days']} дн.) — {info['price_stars']} ⭐️ / {info['price_rub']} ₽"
-        buttons.append([InlineKeyboardButton(text=btn_text, callback_data=f"buy_{code}")])
-    buttons.append([InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back_main")])
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
-
-
-def back_kb(target: str = "back_main") -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⬅️ Назад", callback_data=target)]
-    ])
-
-
-# ==========================================
-#               АДМИН-ПАНЕЛЬ
-# ==========================================
-def admin_main_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📦 Управление тарифами", callback_data="adm_tariffs")],
-        [InlineKeyboardButton(text="🌍 Управление локациями", callback_data="adm_locations")],
-        [InlineKeyboardButton(text="⬅️ В пользовательское меню", callback_data="back_main")]
-    ])
-
-
-@dp.message(Command("admin"))
-@dp.callback_query(F.data == "admin_menu")
-async def open_admin_panel(event: types.Message | types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    user_id = event.from_user.id
-    if user_id != ADMIN_ID:
-        return
+    loc_id = user.get("location")
+    loc_name = config["locations"].get(loc_id, {}).get("name", "Не выбрана")
 
     text = (
-        "⚙️ <b>Панель администратора</b>\n\n"
-        f"• Активных тарифов: <b>{len(config['tariffs'])}</b>\n"
-        f"• Доступных локаций: <b>{len(config['locations'])}</b>\n"
-        f"• Пользователей в базе: <b>{len(users_db)}</b>"
+        f"👤 **Ваш профиль**\n\n"
+        f"🆔 ID: `{callback.from_user.id}`\n"
+        f"📅 Подписка: {status}\n"
+        f"🌍 Текущая локация: **{loc_name}**"
     )
-    if isinstance(event, types.Message):
-        await event.answer(text, parse_mode="HTML", reply_markup=admin_main_kb())
+    await callback.message.edit_text(text, reply_markup=back_to_main_kb(), parse_mode="Markdown")
+    await callback.answer()
+
+
+# --- ТАРИФЫ И ОПЛАТА ---
+@router.callback_query(F.data == "menu_tariffs")
+async def cb_tariffs(callback: CallbackQuery):
+    buttons = []
+    for tid, tdata in config["tariffs"].items():
+        btn_text = f"{tdata['name']} — {tdata['stars']} ⭐️"
+        buttons.append([InlineKeyboardButton(text=btn_text, callback_data=f"buy_{tid}")])
+    buttons.append([InlineKeyboardButton(text="🔙 Назад", callback_data="back_main")])
+
+    await callback.message.edit_text(
+        "💳 **Выберите тарифный план:**\nОплата производится в Telegram Stars.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        parse_mode="Markdown",
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("buy_"))
+async def cb_buy_tariff(callback: CallbackQuery):
+    tid = callback.data.split("_", 1)[1]
+    tariff = config["tariffs"].get(tid)
+    if not tariff:
+        await callback.answer("Тариф не найден.", show_alert=True)
+        return
+
+    await callback.message.answer_invoice(
+        title=f"VPN Подписка: {tariff['name']}",
+        description=f"Доступ ко всем локациям VPN на {tariff['days']} дн.",
+        payload=f"tariff_{tid}",
+        currency="XTR",  # Валюта Telegram Stars
+        prices=[LabeledPrice(label=tariff["name"], amount=tariff["stars"])],
+    )
+    await callback.answer()
+
+
+@router.pre_checkout_query()
+async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery):
+    await pre_checkout_query.answer(ok=True)
+
+
+@router.message(F.successful_payment)
+async def process_successful_payment(message: Message):
+    payload = message.successful_payment.invoice_payload
+    tid = payload.split("_", 1)[1]
+    tariff = config["tariffs"].get(tid)
+    days = tariff["days"] if tariff else 30
+
+    user = get_user(message.from_user.id)
+    now = datetime.now()
+    if is_sub_active(user):
+        current_exp = datetime.fromisoformat(user["expires_at"])
+        new_exp = current_exp + timedelta(days=days)
     else:
-        await event.message.edit_text(text, parse_mode="HTML", reply_markup=admin_main_kb())
-        await event.answer()
+        new_exp = now + timedelta(days=days)
+
+    user["expires_at"] = new_exp.isoformat()
+    save_json(USERS_FILE, users_db)
+
+    await message.answer(
+        f"🎉 **Оплата прошла успешно!**\n\n"
+        f"Подписка продлена на **{days} дн.** (до {new_exp.strftime('%d.%m.%Y %H:%M')}).\n"
+        f"Теперь выберите локацию в меню, чтобы получить ключ.",
+        reply_markup=main_menu_kb(),
+        parse_mode="Markdown",
+    )
 
 
-# --- АДМИН: УПРАВЛЕНИЕ ТАРИФАМИ ---
-@dp.callback_query(F.data == "adm_tariffs")
-async def adm_tariffs_list(callback: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    if callback.from_user.id != ADMIN_ID:
+# --- ЛОКАЦИИ И ВЫДАЧА КЛЮЧА ---
+@router.callback_query(F.data == "menu_locations")
+async def cb_locations(callback: CallbackQuery):
+    user = get_user(callback.from_user.id)
+    if not is_sub_active(user):
+        await callback.answer("❌ У вас нет активной подписки! Сначала выберите тариф.", show_alert=True)
         return
 
     buttons = []
-    for code, t in config["tariffs"].items():
-        buttons.append([InlineKeyboardButton(
-            text=f"✏️ {t['name']} | {t['days']} дн. | {t['price_stars']}⭐️ / {t['price_rub']}₽",
-            callback_data=f"adm_t_edit_{code}"
-        )])
-    buttons.append([InlineKeyboardButton(text="➕ Добавить тариф", callback_data="adm_t_add")])
-    buttons.append([InlineKeyboardButton(text="⬅️ В админ-меню", callback_data="admin_menu")])
+    for lid, ldata in config["locations"].items():
+        buttons.append([InlineKeyboardButton(text=ldata["name"], callback_data=f"loc_{lid}")])
+    buttons.append([InlineKeyboardButton(text="🔙 Назад", callback_data="back_main")])
 
     await callback.message.edit_text(
-        "📦 <b>Управление тарифами:</b>\nНажмите на тариф, чтобы изменить срок, цену или удалить его.",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+        "🌍 **Выберите локацию сервера:**",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        parse_mode="Markdown",
     )
     await callback.answer()
 
 
-@dp.callback_query(F.data.startswith("adm_t_edit_"))
-async def adm_tariff_detail(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        return
-    code = callback.data.replace("adm_t_edit_", "")
-    t = config["tariffs"].get(code)
-    if not t:
-        await callback.answer("Тариф не найден", show_alert=True)
+@router.callback_query(F.data.startswith("loc_"))
+async def cb_select_location(callback: CallbackQuery):
+    user = get_user(callback.from_user.id)
+    if not is_sub_active(user):
+        await callback.answer("❌ Срок подписки истек.", show_alert=True)
         return
 
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⏳ Изменить срок (дни)", callback_data=f"adm_t_days_{code}")],
-        [InlineKeyboardButton(text="💰 Изменить цены", callback_data=f"adm_t_price_{code}")],
-        [InlineKeyboardButton(text="🗑 Удалить тариф", callback_data=f"adm_t_del_{code}")],
-        [InlineKeyboardButton(text="⬅️ К списку тарифов", callback_data="adm_tariffs")]
-    ])
-    await callback.message.edit_text(
-        f"⚙️ <b>Редактирование тарифа:</b>\n\n"
-        f"• Название: <b>{t['name']}</b>\n"
-        f"• Срок: <b>{t['days']} дн.</b>\n"
-        f"• Цена: <b>{t['price_stars']} ⭐️</b> / <b>{t['price_rub']} ₽</b>",
-        parse_mode="HTML",
-        reply_markup=kb
+    lid = callback.data.split("_", 1)[1]
+    loc = config["locations"].get(lid)
+    if not loc:
+        await callback.answer("Локация не найдена.", show_alert=True)
+        return
+
+    user["location"] = lid
+    save_json(USERS_FILE, users_db)
+
+    text = (
+        f"✅ Выбрана локация: **{loc['name']}**\n\n"
+        f"🔑 **Ваш ключ доступа** (нажмите, чтобы скопировать):\n"
+        f"`{loc['key']}`\n\n"
+        f"Вставьте этот ключ в приложение (v2rayNG, Streisand или Hiddify)."
     )
+    await callback.message.edit_text(text, reply_markup=back_to_main_kb(), parse_mode="Markdown")
     await callback.answer()
 
 
-@dp.callback_query(F.data.startswith("adm_t_del_"))
-async def adm_tariff_delete(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        return
-    code = callback.data.replace("adm_t_del_", "")
-    if code in config["tariffs"]:
-        del config["tariffs"][code]
-        save_config(config)
-    await callback.answer("Тариф удален ✅", show_alert=True)
-    await adm_tariffs_list(callback, None)
-
-
-# Изменение срока тарифа
-@dp.callback_query(F.data.startswith("adm_t_days_"))
-async def adm_t_days_start(callback: types.CallbackQuery, state: FSMContext):
-    code = callback.data.replace("adm_t_days_", "")
-    await state.update_data(edit_code=code)
-    await state.set_state(AdminStates.edit_tariff_days)
-    await callback.message.edit_text("Введите новый срок действия тарифа в <b>днях</b> (например: <code>45</code>):", parse_mode="HTML")
+# --- ИНСТРУКЦИЯ ---
+@router.callback_query(F.data == "menu_help")
+async def cb_help(callback: CallbackQuery):
+    text = (
+        "📖 **Как подключиться:**\n\n"
+        "1. Скачайте приложение для вашей платформы:\n"
+        "   • **Android:** v2rayNG или Hiddify\n"
+        "   • **iOS / macOS:** Streisand или FoXray\n"
+        "   • **Windows:** Hiddify или Nekoray\n"
+        "2. Скопируйте ключ в разделе «Выбрать локацию».\n"
+        "3. В приложении нажмите **«+» -> «Импорт из буфера обмена»**.\n"
+        "4. Нажмите кнопку подключения."
+    )
+    await callback.message.edit_text(text, reply_markup=back_to_main_kb(), parse_mode="Markdown")
     await callback.answer()
 
 
-@dp.message(AdminStates.edit_tariff_days)
-async def adm_t_days_save(message: types.Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID or not message.text.isdigit():
-        await message.answer("Введите целое число дней.")
-        return
-    data = await state.get_data()
-    code = data["edit_code"]
-    config["tariffs"][code]["days"] = int(message.text)
-    save_config(config)
-    await state.clear()
-    await message.answer(f"✅ Срок тарифа обновлен: <b>{message.text} дн.</b>", parse_mode="HTML", reply_markup=back_kb("adm_tariffs"))
-
-
-# Изменение цен тарифа
-@dp.callback_query(F.data.startswith("adm_t_price_"))
-async def adm_t_price_start(callback: types.CallbackQuery, state: FSMContext):
-    code = callback.data.replace("adm_t_price_", "")
+# ================= АДМИН-ПАНЕЛЬ (/admin) =================
+def admin_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="➕ Добавить тариф", callback_data="adm_add_tariff")],
