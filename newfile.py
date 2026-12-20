@@ -68,9 +68,11 @@ async def create_vpn_key(user_id: int) -> str:
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
     await message.answer(
-        f"👋 Привет, <b>{message.from_user.first_name}</b>!\n\n"
-        "Этот бот выдаст доступ к быстрому и защищенному VPN.\n"
-        "Выберите действие в меню ниже:",
+        f"👋 **Добро пожаловать в VPN-сервис!**\n\n"
+        "• Высокая скорость и стабильное соединение\n"
+        "• Современный протокол VLESS Reality\n"
+        "• Мгновенная выдача ключа после оплаты\n\n"
+        "Выберите нужное действие в меню ниже:",
         parse_mode="HTML",
         reply_markup=main_menu_kb()
     )
